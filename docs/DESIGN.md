@@ -1,6 +1,8 @@
 # SOL Stacker: design exploration
 
-*Status: exploration, no code yet. Last revised 2026-12-08.*
+*Status: design + first code. Go on Google Cloud (see [ADR 0001](decisions/0001-go.md) and [ADR 0002](decisions/0002-gcp-cloud-run.md)). Last revised 2026-12-08.*
+
+Built so far: the invariant maths (`internal/invariant`), a GET-only Coinbase client (`internal/coinbase`), the fill ledger (`internal/ledger`) and the read-only `cmd/inspect` tool. Nothing places orders yet.
 
 A spot-only, maker-only agent on Coinbase Advanced Trade. Its only goal is to **end each trading cycle holding more SOL than it started with**. The design is a level-triggered reconciler: a declarative spec states the desired state, and a pure planner converges Coinbase's actual orders toward it.
 
@@ -16,7 +18,7 @@ A spot-only, maker-only agent on Coinbase Advanced Trade. Its only goal is to **
 | Trigger model | **Level-triggered, not edge-triggered.** WebSocket events and Telegram callbacks only *wake* the reconciler. Every run re-reads actual state and recomputes the plan from scratch. A missed event costs latency, never correctness. |
 | Idempotency | Deterministic `client_order_id` per (bucket, cycle, leg, revision), written to an intent log *before* submit. One writer at a time (serial queue + conditional writes). |
 | Bucket isolation | Use **one Coinbase portfolio per bucket**, with an API key scoped to that portfolio, if your Singapore account supports portfolios **[verify]**. The staking reserve then sits where the key cannot reach it. Software ledgers are the fallback, not the main defence. |
-| Stack | **AWS ap-southeast-1:** EventBridge Scheduler + SQS FIFO + one Lambda reconciler + DynamoDB + Secrets Manager + a Function URL for Telegram. Should cost a few US$ a month. Add the WebSocket listener later, as a small always-on container that only pokes the queue. |
+| Stack | **Go on Google Cloud, asia-southeast1:** Cloud Scheduler + Cloud Tasks (one worker per bucket) + a Cloud Run reconciler + Firestore + Secret Manager, with a small separate Cloud Run service for Telegram callbacks. Likely US$0-2 a month. Add the WebSocket listener later, as a tiny always-on process that only pokes the queue. AWS remains a fully equivalent fallback (section 2.3). |
 | Phase 1 | `mode: approval` + `dry_run: true` until the planner's output has matched your manual decisions for a few weeks. |
 
 ---
@@ -39,51 +41,53 @@ Intents (what we said we'd do, write-ahead) ────────────
 
 `plan()` must be a **pure function** (no I/O, no clock reads except a `now` argument). That makes it unit-testable and property-testable, and replayable against historical fills.
 
-### 1.2 Bucket spec (Pydantic sketch)
+### 1.2 Bucket spec (Go sketch)
 
-```python
-from decimal import Decimal
-from enum import Enum
-from pydantic import BaseModel, Field, model_validator
+All money, prices and sizes are `decimal.Decimal` (`shopspring/decimal`), never `float64`. Specs are loaded from YAML, validated, and stored with a version number.
 
-class Mode(str, Enum):
-    approval = "approval"      # stage the plan, ask on Telegram, execute on approve
-    autonomous = "autonomous"  # execute the plan directly
-    paused = "paused"          # observe and ledger only; place nothing, cancel nothing
+```go
+type Mode string
 
-class SwingPolicy(BaseModel):
-    # SOL-denominated net gain per closed cycle, AFTER both maker fees.
-    # This is the invariant; spreads are derived from it.
-    min_net_gain: Decimal = Decimal("0.005")     # 0.5%: hard floor, the planner never goes below it
-    target_net_gain: Decimal = Decimal("0.015")  # 1.5%: default buy-back target
-    max_net_gain: Decimal = Decimal("0.035")     # 3.5%: ceiling, so the bucket isn't parked forever
-    sell_anchor: str = "last_buy_price"          # or "manual" (use sell_price below)
-    sell_markup: Decimal = Decimal("0.02")       # sell = anchor * (1 + markup)
-    sell_price: Decimal | None = None            # only with sell_anchor = manual
+const (
+    ModeApproval   Mode = "approval"   // stage the plan, ask on Telegram, execute on approve
+    ModeAutonomous Mode = "autonomous" // execute the plan directly
+    ModePaused     Mode = "paused"     // observe and ledger only; place nothing, cancel nothing
+)
 
-class BucketSpec(BaseModel):
-    id: str                                      # "sol-btc-swing"
-    product_id: str                              # "SOL-BTC"
-    portfolio_uuid: str | None = None            # Coinbase portfolio, if used for isolation
-    mode: Mode = Mode.approval
-    dry_run: bool = True
-    policy: SwingPolicy
-    min_counter_order_base: Decimal = Decimal("0.05")  # don't place counters smaller than this (SOL)
-    adopt_order_ids: list[str] = []              # existing orders this bucket takes ownership of
-    max_orders_per_day: int = 6                  # circuit breaker
-    max_price_deviation: Decimal = Decimal("0.25")  # refuse orders >25% from mid (fat-finger guard)
+type SwingPolicy struct {
+    // SOL-denominated NET gain per closed cycle, after both maker fees.
+    // This is the invariant; prices are derived from it (see internal/invariant).
+    MinNetGain    decimal.Decimal `yaml:"min_net_gain"`    // 0.005: hard floor, the planner never goes below it
+    TargetNetGain decimal.Decimal `yaml:"target_net_gain"` // 0.015: default buy-back target
+    MaxNetGain    decimal.Decimal `yaml:"max_net_gain"`    // 0.035: ceiling, so the bucket isn't parked forever
+    SellAnchor    string          `yaml:"sell_anchor"`     // "last_buy_price" or "manual"
+    SellMarkup    decimal.Decimal `yaml:"sell_markup"`     // sell = anchor * (1 + markup)
+    SellPrice     decimal.Decimal `yaml:"sell_price"`      // only with sell_anchor: manual
+}
 
-    @model_validator(mode="after")
-    def gains_ordered(self):
-        p = self.policy
-        assert 0 < p.min_net_gain <= p.target_net_gain <= p.max_net_gain
-        return self
+type BucketSpec struct {
+    ID                 string          `yaml:"id"`          // "sol-btc-swing"
+    ProductID          string          `yaml:"product_id"`  // "SOL-BTC"
+    PortfolioUUID      string          `yaml:"portfolio_uuid,omitempty"`
+    Mode               Mode            `yaml:"mode"`        // default: approval
+    DryRun             bool            `yaml:"dry_run"`     // default: true
+    Policy             SwingPolicy     `yaml:"policy"`
+    MinCounterOrderSOL decimal.Decimal `yaml:"min_counter_order_base"` // don't place counters smaller than this
+    AdoptOrderIDs      []string        `yaml:"adopt_order_ids"`        // existing orders this bucket takes ownership of
+    MaxOrdersPerDay    int             `yaml:"max_orders_per_day"`     // circuit breaker
+    MaxPriceDeviation  decimal.Decimal `yaml:"max_price_deviation"`    // refuse orders far from mid (fat-finger guard)
+}
 
-class Spec(BaseModel):
-    version: int
-    fee_rate_assumed: Decimal = Decimal("0.0009")   # planner halts if the live maker rate is higher
-    reserve_sol: Decimal = Decimal("1.113")          # never touched; used only for the balance check
-    buckets: list[BucketSpec]
+type Spec struct {
+    Version        int             `yaml:"version"`
+    FeeRateAssumed decimal.Decimal `yaml:"fee_rate_assumed"` // planner halts if the live maker rate is higher
+    ReserveSOL     decimal.Decimal `yaml:"reserve_sol"`      // never touched; used only for the balance check
+    Buckets        []BucketSpec    `yaml:"buckets"`
+}
+
+// Validate enforces 0 < Min <= Target <= Max, mode is known, IDs unique, etc.
+// A spec that fails validation is never activated.
+func (s Spec) Validate() error
 ```
 
 As YAML, which lives in Git:
@@ -115,23 +119,25 @@ Your own history shows why: `1.006 → 1.004` was a cycle that **lost** coin. Th
 
 Each bucket alternates between two phases. A *cycle* always starts and ends in SOL, because SOL is the unit you measure success in.
 
-```python
-class Cycle(BaseModel):
-    n: int                          # cycle number, monotonic per bucket
-    sol_in: Decimal                 # SOL committed to the sell leg
-    sol_sold: Decimal = 0           # cumulative SOL actually filled on the sell leg
-    quote_received: Decimal = 0     # net of fees, from the fills (not computed from the rate)
-    quote_spent: Decimal = 0        # gross incl. fees, on the buy leg
-    sol_bought: Decimal = 0
+```go
+type Cycle struct {
+    N             int             // cycle number, monotonic per bucket
+    SolIn         decimal.Decimal // SOL committed to the sell leg
+    SolSold       decimal.Decimal // cumulative SOL actually filled on the sell leg
+    QuoteReceived decimal.Decimal // net of fees, from the fills (not computed from the rate)
+    QuoteSpent    decimal.Decimal // gross incl. fees, on the buy leg
+    SolBought     decimal.Decimal
+}
 
-class BucketLedger(BaseModel):
-    bucket_id: str
-    free_sol: Decimal               # owned by the bucket, not in an order
-    free_quote: Decimal             # BTC or USDC owned by the bucket, not in an order
-    cycle: Cycle
-    seen_trade_ids: set[str]        # dedupe (or a DynamoDB item per trade_id with a conditional put)
-    fills_cursor: str               # last processed fill time / sequence
-    version: int                    # optimistic concurrency
+type BucketLedger struct {
+    BucketID     string
+    FreeSOL      decimal.Decimal // owned by the bucket, not in an order
+    FreeQuote    decimal.Decimal // BTC or USDC owned by the bucket, not in an order
+    Cycle        Cycle
+    SeenTradeIDs map[string]struct{} // dedupe (or one Firestore doc per trade_id, created with Create())
+    FillsCursor  string              // last processed fill time / sequence
+    Version      int64               // optimistic concurrency
+}
 ```
 
 **The core invariant (fees in quote, both legs).** Coinbase charges spot fees in the quote currency **[verify for SOL-BTC]**:
@@ -147,7 +153,12 @@ Pb_max(g) = quote_received / (sol_sold · (1+f) · (1+g))
 
 Here `quote_received` is the actual net from fills. Every buy-back price must satisfy `Pb ≤ Pb_max(min_net_gain)`, after rounding.
 
-Worked example on your SOL-BTC bucket: selling 1.051 SOL at 0.0013750 nets 0.00144382 BTC. A buy-back at `Pb = 0.0013546` (target +1.5%, rounded down to tick) returns **1.0649 SOL (+1.32% net)**. The pure break-even buy price is 0.0013725.
+Worked example on your SOL-BTC bucket (this is a passing test in `internal/invariant`): selling 1.051 SOL at 0.0013750 nets 0.0014438244 BTC.
+* To lock in **+1.5% net SOL**, the highest allowed buy-back price is **0.0013522** (with illustrative increments of 1e-7 for price and 1e-8 for size). One tick higher fails the check.
+* A buy-back at 0.0013546, which is a plain 1.5% *price spread* below the sell, only nets about **+1.32% SOL**. Price spread and net gain are different numbers, so the spec is written in net gain.
+* The pure break-even buy price is about 0.0013725.
+
+`MaxBuybackPrice` is exact, not approximate. It first rounds the required SOL size *up* to the base increment, then derives the price and rounds that *down* to the tick, so the rounded order can never fall below the target. A 20,000-case property test checks this.
 
 ### 1.4 The reconcile loop
 
@@ -191,10 +202,10 @@ A bug in the planner then cannot reach Coinbase on its own.
 
 | Mechanism | What it protects against |
 |---|---|
-| **Level-triggered reconcile.** Every run re-fetches open orders and fills since the cursor, regardless of what woke it. | Missed WebSocket messages, dropped connections, Lambda cold starts. A 1-minute sweep bounds the staleness. |
+| **Level-triggered reconcile.** Every run re-fetches open orders and fills since the cursor, regardless of what woke it. | Missed WebSocket messages, dropped connections, instance restarts and cold starts. A 1-minute sweep bounds the staleness. |
 | **Deterministic `client_order_id`**, for example `sst-{bucket}-{cycle}-{leg}-{rev}`, hashed to a UUID if needed. | Retries after timeouts. Coinbase returns the existing order instead of creating a second one when a `client_order_id` is reused **[verify]**. |
 | **Write-ahead intent.** Put `intent{client_order_id, status=PENDING}` with a conditional write *before* calling create_order, then mark it SUBMITTED. | A crash between submit and persist. The next run sees PENDING and looks the order up by `client_order_id` among open and recent orders: adopt it if found, re-submit with the same id if not. |
-| **Single writer per bucket.** SQS FIFO with `MessageGroupId=bucket_id` feeding a Lambda with reserved concurrency, plus a `version` conditional write on the ledger. | The schedule, a WebSocket hint and a Telegram approval all firing at once. |
+| **Single writer per bucket.** A Cloud Tasks queue per bucket with `maxConcurrentDispatches=1`, plus a `version` check inside the Firestore transaction that writes the ledger. | The schedule, a WebSocket hint and a Telegram approval all firing at once. |
 | **Fill dedupe by `trade_id`.** | Fills replayed by WebSocket and by REST. |
 | **Ownership by tag.** The reconciler only ever sees or cancels orders whose `client_order_id` carries its prefix, or which are in `adopt_order_ids`. | Touching your manual orders. |
 | **Balance conservation check** (see 3.6). | Drift between the ledger and the exchange. |
@@ -203,41 +214,47 @@ A bug in the planner then cannot reach Coinbase on its own.
 
 ## 2. Cloud-native stack comparison
 
-**What the workload actually needs.** Orders rest for hours or days, and a buy-back 30–60 s after a fill is as good as one 300 ms after it. So:
+**What the workload actually needs.** Orders rest for hours or days, and a buy-back 30-60 s after a fill is as good as one 300 ms after it. So:
 
 * WebSocket is a **latency and notification optimisation**, not a correctness requirement.
 * Durable state is small, a few KB per bucket.
 * Approval needs one public HTTPS endpoint.
 
-This favours serverless plus a schedule, with the WebSocket bolted on as an optional "poke".
+This favours serverless plus a schedule, with the WebSocket bolted on later as an optional "poke".
 
-| | **A. AWS serverless** (recommended) | **B. GCP Cloud Run** | **C. Single container on Fly.io** (+ optional Temporal) |
+### 2.1 Recommended: Go on Google Cloud (asia-southeast1, Singapore)
+
+| Job | Service |
+|---|---|
+| Wake every minute | **Cloud Scheduler** |
+| One reconcile at a time per bucket | **Cloud Tasks** queue with `maxConcurrentDispatches = 1` (task name = dedupe key) |
+| Reconciler | **Cloud Run** service running the Go binary, not publicly callable (only Cloud Tasks / Scheduler via OIDC) |
+| State: spec, ledger, intents, staged plans | **Firestore** (transactions and `Create()` give the locking and dedupe) |
+| Telegram approvals | A small **separate public Cloud Run service**: verify the `X-Telegram-Bot-Api-Secret-Token` header, check the chat ID allowlist, enqueue a task |
+| API keys, Telegram token | **Secret Manager**, read at start-up by the runtime service account only |
+| WebSocket (later) | A tiny always-on process (Cloud Run with min-instances 1, or an `e2-micro` VM) that only enqueues "reconcile bucket X" |
+
+Rough cost: about US$0-2 a month, because one run a minute is roughly 43,000 short runs a month, inside the free tiers **[verify current free-tier limits]**. An always-on WebSocket listener adds roughly US$10-20 on Cloud Run, or less on a small VM.
+
+Like AWS, a fixed outgoing IP for locking your Coinbase key to one address needs a paid NAT (Cloud NAT). That stays optional.
+
+### 2.2 Why Go
+
+* A single static binary starts in milliseconds, which suits scale-to-zero Cloud Run and a long-lived WebSocket listener equally.
+* Strict typing for money handling, with `shopspring/decimal` and a ban on floats in trading code.
+* `pgregory.net/rapid` or plain randomized tests for the property tests.
+* Caveat: Coinbase's Go SDK is sample code (`coinbase-samples`), less mature than the Python one. We call the REST API directly (a GET-only client exists already); the only fiddly part is the per-request signed JWT, which is a few dozen lines and is unit-tested.
+
+### 2.3 Alternatives considered
+
+| | **AWS serverless** | **Single container on Fly.io** | **Temporal Cloud** |
 |---|---|---|---|
-| Reconciler | Lambda (Python, arm64), reserved concurrency | Cloud Run job or service | One asyncio process |
-| Triggers | EventBridge Scheduler (1 min) → SQS FIFO → Lambda | Cloud Scheduler → Pub/Sub → Cloud Run | In-process timer + WebSocket |
-| WebSocket ingest | Optional: Fargate Spot task or a tiny Fly machine that only enqueues "reconcile bucket X" | Cloud Run with min-instances=1 and CPU always allocated | Native, same process |
-| State | DynamoDB (conditional writes give fencing) | Firestore transactions | SQLite on a volume, with Litestream backup to S3/R2 |
-| Approval endpoint | Lambda Function URL (Telegram webhook) | Same Cloud Run service | Same process |
-| Secrets | Secrets Manager / SSM SecureString | Secret Manager | Fly secrets (env vars) |
-| Region | ap-southeast-1 | asia-southeast1 | `sin` |
-| Rough cost / month | ~US$1–3 without WebSocket; +~US$4–10 with an always-on Fargate WebSocket task | ~US$0–2 without WebSocket; ~US$10–20 with an always-on instance | ~US$2–5 per machine. Temporal Cloud adds roughly US$100+ **[verify current pricing]** |
-| Ops overhead | Low. Fully managed, with good IaC (CDK / SAM). | Low | Lowest moving parts, but you own uptime, the restart policy and backups |
-| Single-writer guarantee | Strong: FIFO group + reserved concurrency + conditional writes | Medium: needs a transaction or lease | Trivial: one process (but one process is also one failure domain) |
-| Static egress IP for a Coinbase key IP allowlist | Needs a NAT gateway (~US$35+/mo in SG). Usually skipped. | Needs Cloud NAT (paid) | Fly offers static egress IPs **[verify plan / cost]** |
+| Shape | EventBridge Scheduler to SQS FIFO to Lambda, DynamoDB, Secrets Manager | One long-lived process with SQLite on a volume and Litestream backup | Durable workflows, timers and approval signals |
+| Single-writer guarantee | Strong (FIFO group + reserved concurrency + conditional writes) | Trivial, but one process is one failure domain | Built in |
+| Rough cost / month | ~US$1-3 (+~US$4-10 for an always-on WebSocket task) | ~US$2-5 | roughly US$100+ **[verify]** |
+| Verdict | Equivalent to the GCP plan. Pick it if you already live in AWS. | Fine for one person, but you own uptime and backups. | Excellent fit technically, too expensive for a few buckets. |
 
-**Recommendation: A.** It maps the controller pattern onto managed primitives:
-
-* SQS FIFO is the work queue.
-* Lambda is the stateless reconciler.
-* DynamoDB is the status store.
-* EventBridge is the resync period.
-
-Its cost at idle is essentially zero, and it has nothing to patch.
-
-* **Start without the WebSocket.** Polling `list_fills` once a minute keeps you within rate limits and is good enough for Phase 1.
-* **Add the WebSocket listener in Phase 2** for instant Telegram fill alerts. It stays a dumb, restartable pipe: it subscribes to the `user` and `heartbeats` channels, and on any order event it enqueues `{bucket_id}`. It never computes or trades.
-* **Temporal is attractive** (durable timers, an approval signal, built-in retries), but for a few buckets it costs more than everything else combined. A DynamoDB-backed staged plan with an expiry gives you the same human-in-the-loop semantics.
-* **If you prefer one box**, option C is perfectly reasonable. Keep the *same* pure `plan()`, intents and level-triggered loop, so moving to A later is only a deployment change.
+Whichever platform is used, the pure planner, intents, ledger and level-triggered loop stay identical. Only the deployment changes.
 
 ### Approval flow (any stack)
 
@@ -321,10 +338,10 @@ Portfolio-scoped keys make this check nearly trivial, and they make the reserve 
 | Order disappears (expired, cancelled by Coinbase, delisting, `cancel_only` status) | The ledger is unaffected (no fill). The planner re-places it if the product is tradeable, otherwise it alerts and waits. |
 | Live maker fee rate rises (volume tier drops) | `get_transaction_summary` on each run. If `fee > fee_rate_assumed`, buy-back prices are recomputed with the real fee. If the fee is above a hard ceiling, pause. |
 | API 429 / 5xx / timeout on create | Retry with the **same** `client_order_id` (idempotent). Pending intents are resolved on the next run. |
-| JWT / clock skew | CDP keys sign short-lived JWTs (roughly 2 minutes). Make one per request, and on the WebSocket per subscribe **[verify]**. Lambda clocks are NTP-synced. |
+| JWT / clock skew | CDP keys sign short-lived JWTs (roughly 2 minutes). Make one per request, and on the WebSocket per subscribe **[verify]**. Cloud Run clocks are NTP-synced. |
 | WebSocket sequence gap or silent socket | Detect with `heartbeats` and the sequence numbers, then reconnect and enqueue a full reconcile. The snapshot on (re)subscribe is just another hint. |
 | Telegram down | Approval mode simply doesn't progress. Nothing trades. That is fail-closed by design. |
-| Bad spec pushed | Pydantic validation plus a `plan --dry-run` diff in CI before the spec version is activated. |
+| Bad spec pushed | `Spec.Validate()` plus a `plan --dry-run` diff in CI before the spec version is activated. |
 | Key compromise | Trade-only, no transfer or withdraw scope, portfolio-scoped. Residual risk: an attacker could trade your funds badly (for example into an illiquid book they control). An IP allowlist mitigates that if you pay for static egress. |
 
 ---
@@ -338,10 +355,17 @@ Portfolio-scoped keys make this check nearly trivial, and they make the reserve 
 
 ---
 
-## 5. Suggested next steps
+## 5. Progress and next steps
 
-1. **Spike (1–2 evenings):** a read-only script that pulls products, open orders, fills and the fee tier, and prints the ledger for both buckets reconstructed from fill history. This verifies the **[verify]** items above.
-2. Pure `plan()` + `assert_invariants()` with property tests. Example property: *for any fill sequence, a closed cycle never ends with less SOL than it started*.
-3. A dry-run reconciler on AWS (schedule → FIFO → Lambda → DynamoDB) posting plans to Telegram.
-4. Approval mode, live, on the SOL-BTC bucket only.
+Done:
+1. **Invariant maths** (`internal/invariant`): max buy-back price, rounding, independent re-check, with a 20,000-case property test.
+2. **GET-only Coinbase client** (`internal/coinbase`) with CDP JWT signing, pagination, and a test that fails if any non-GET method is ever added.
+3. **Fill ledger** (`internal/ledger`): dedupes by trade ID and totals base and quote.
+4. **`cmd/inspect`**: read-only report of fee tier, portfolios, balances, product increments, open orders (flags any that are not post-only) and fill history. Tested against a fake server only. It has **not** yet run against the real Coinbase API.
+
+Next:
+1. Run `inspect` against your account with a **view-only** key. This settles the **[verify]** items (fee currency, portfolios, increments, order fields).
+2. Pure `plan()` + `assert_invariants()` + the spec loader, with property tests: *for any fill sequence, a closed cycle never ends with less SOL than it started*.
+3. A dry-run reconciler on Cloud Run (Scheduler, Cloud Tasks, Firestore) that posts plans to Telegram.
+4. A separate order-placing package, post-only by construction, used first in approval mode on the SOL-BTC bucket only.
 5. A WebSocket poker, then autonomous mode per bucket once the approval history looks boring.
